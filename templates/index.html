@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gemini Email Responder</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>Gemini Email Responder</h1>
+
+    <section class="card">
+      <h2>Connect & Fetch</h2>
+      <form id="fetchForm">
+        <label>Email (IMAP user): <input type="email" name="email" required /></label>
+        <label>Password / App password: <input type="password" name="password" required /></label>
+        <label>IMAP server: <input type="text" name="imap_server" value="imap.gmail.com" /></label>
+        <label>Days to look back: <input type="number" name="days" value="10" min="1" /></label>
+        <button type="submit">Fetch unread</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Gemini & SMTP Settings</h2>
+      <form id="settingsForm">
+        <label>Gemini API Key: <input type="text" name="gemini_key" placeholder="GEMINI_API_KEY" required /></label>
+        <label>SMTP user (sender email): <input type="email" name="smtp_user" required/></label>
+        <label>SMTP password (app password recommended): <input type="password" name="smtp_pass" required/></label>
+        <label>SMTP server: <input type="text" name="smtp_server" value="smtp.gmail.com" /></label>
+        <label>SMTP port: <input type="number" name="smtp_port" value="587" /></label>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Fetched Emails</h2>
+      <div id="emails"></div>
+    </section>
+
+  </div>
+
+  <script>
+    async function postJson(path, body){
+      const r = await fetch(path, {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify(body)
+      });
+      try {
+        return await r.json();
+      } catch (e) {
+        return { error: 'Invalid JSON response from server' };
+      }
+    }
+
+    document.getElementById('fetchForm').addEventListener('submit', async (e)=>{
+      e.preventDefault();
+      const form = e.target;
+      const data = {
+        email: form.email.value,
+        password: form.password.value,
+        imap_server: form.imap_server.value,
+        days: form.days.value
+      };
+      const res = await postJson('/fetch_emails', data);
+      if(res.error){ alert('Fetch error: ' + (res.error || res.details || JSON.stringify(res))); return; }
+      renderEmails(res.emails);
+    });
+
+    function renderEmails(emails){
+      const container = document.getElementById('emails');
+      container.innerHTML = '';
+      for(const id in emails){
+        const e = emails[id];
+        const div = document.createElement('div');
+        div.className = 'email';
+        div.innerHTML = `
+          <h3>${escapeHtml(e.subject || '(no subject)')}</h3>
+          <div class='meta'>From: ${escapeHtml(e.from)}</div>
+          <pre class='body'>${escapeHtml((e.body||'').substring(0,2000))}</pre>
+          <div class='attachments'></div>
+          <div class='actions'>
+            <button data-id='${id}' class='gen'>Generate Reply</button>
+            <button data-id='${id}' class='send'>Send Reply</button>
+            <label style="margin-left:10px;"><input type='checkbox' data-id='${id}' class='attachcb' /> Include attachments</label>
+          </div>
+          <div class='reply' id='reply_${id}'></div>
+        `;
+
+        // attachments
+        const attachDiv = div.querySelector('.attachments');
+        if(e.attachments && e.attachments.length){
+          for(const a of e.attachments){
+            const aEl = document.createElement('div');
+            const fname = a.filename;
+            const serverName = a.path.split('/').pop();
+            aEl.innerHTML = `<a href='/download/${encodeURIComponent(serverName)}' target='_blank'>${escapeHtml(fname)}</a>`;
+            attachDiv.appendChild(aEl);
+          }
+        }
+
+        container.appendChild(div);
+      }
+
+      // wire buttons
+      document.querySelectorAll('button.gen').forEach(btn => btn.onclick = async (ev)=>{
+        const id = ev.target.dataset.id;
+        const gemini_key = document.querySelector('input[name="gemini_key"]').value;
+        if(!gemini_key){ alert('Enter Gemini API key in settings first'); return; }
+        const tone = 'polite and concise';
+        ev.target.disabled = true;
+        ev.target.textContent = 'Generating...';
+        try {
+          const resp = await postJson('/generate_reply',{email_id:id, gemini_key, tone});
+          if(resp.error){ alert('Gen error: '+(resp.error || resp.details || JSON.stringify(resp))); return; }
+          document.getElementById('reply_'+id).innerHTML = `<h4>${escapeHtml(resp.reply_subject)}</h4><pre>${escapeHtml(resp.reply_body)}</pre>`;
+        } finally {
+          ev.target.disabled = false;
+          ev.target.textContent = 'Generate Reply';
+        }
+      });
+
+      document.querySelectorAll('button.send').forEach(btn => btn.onclick = async (ev)=>{
+        const id = ev.target.dataset.id;
+        const settings = Object.fromEntries(new FormData(document.getElementById('settingsForm')).entries());
+        if(!settings.smtp_user || !settings.smtp_pass){ alert('Fill SMTP settings before sending'); return; }
+        const include_attachments = document.querySelector('input.attachcb[data-id="'+id+'"]').checked;
+        const replyDiv = document.getElementById('reply_'+id);
+        if(!replyDiv || !replyDiv.innerText.trim()){ alert('Generate the reply first'); return; }
+        const reply_subject = replyDiv.querySelector('h4').innerText;
+        const reply_body = replyDiv.querySelector('pre').innerText;
+        const payload = {
+          email_id: id,
+          smtp_server: settings.smtp_server,
+          smtp_port: settings.smtp_port || 587,
+          smtp_user: settings.smtp_user,
+          smtp_pass: settings.smtp_pass,
+          reply_subject,
+          reply_body,
+          include_attachments
+        };
+        ev.target.disabled = true;
+        ev.target.textContent = 'Sending...';
+        try {
+          const res = await postJson('/send_reply', payload);
+          if(res.error){ alert('Send failed: '+(res.error || JSON.stringify(res))); return; }
+          alert('Reply sent successfully');
+        } finally {
+          ev.target.disabled = false;
+          ev.target.textContent = 'Send Reply';
+        }
+      });
+    }
+
+    // small helper to avoid injecting raw HTML
+    function escapeHtml(unsafe) {
+      if(unsafe === null || unsafe === undefined) return '';
+      return String(unsafe)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/\"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+    }
+  </script>
+</body>
+</html>
